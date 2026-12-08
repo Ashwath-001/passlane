@@ -280,11 +280,19 @@ impl Scratch {
 #[cfg(unix)]
 struct PtyRun {
     /// Every byte the binary wrote to the terminal — what a terminal
-    /// emulator would have rendered.
+    /// emulator would have rendered — less the two bracketed-paste mode
+    /// switches, which a terminal acts on and never shows.
     screen: String,
+    /// Whether bracketed paste was asked for during the prompt and
+    /// switched off again afterwards (passlane#109): on once, off once,
+    /// in that order.
+    paste_mode_restored: bool,
     success: bool,
     /// Whether the terminal echoes and assembles lines again afterwards.
     terminal_restored: bool,
+    /// The input the command left unread on the terminal: what the
+    /// shell would read next.
+    left_unread: String,
 }
 
 #[cfg(unix)]
@@ -380,11 +388,33 @@ impl Scratch {
         let wanted = libc::ECHO | libc::ICANON | libc::ISIG;
         let terminal_restored = settings.c_lflag & wanted == wanted;
 
+        // What is still waiting to be read, taken without blocking: a
+        // moment first, for the Enter written last to arrive behind it.
+        std::thread::sleep(Duration::from_millis(100));
+        let mut unread = [0u8; 4096];
+        // SAFETY: the descriptor is this side's own, the buffer valid
+        // for its length; a read that would block returns -1.
+        let left = unsafe {
+            let flags = libc::fcntl(slave.as_raw_fd(), libc::F_GETFL);
+            libc::fcntl(slave.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            libc::read(slave.as_raw_fd(), unread.as_mut_ptr().cast(), unread.len())
+        };
+        let left_unread =
+            String::from_utf8_lossy(&unread[..usize::try_from(left).unwrap_or(0)]).to_string();
+
         // Closing this side's copy of the terminal ends the reader.
         drop(slave);
         reader.join().unwrap();
+        const PASTE_ON: &str = "\x1b[?2004h";
+        const PASTE_OFF: &str = "\x1b[?2004l";
+        let raw = shown();
+        let paste_mode_restored = raw.matches(PASTE_ON).count() == 1
+            && raw.matches(PASTE_OFF).count() == 1
+            && raw.find(PASTE_ON) < raw.find(PASTE_OFF);
         PtyRun {
-            screen: shown(),
+            screen: raw.replace(PASTE_ON, "").replace(PASTE_OFF, ""),
+            paste_mode_restored,
+            left_unread,
             success,
             terminal_restored,
         }
@@ -508,6 +538,42 @@ fn a_response_pasted_at_the_approve_prompt_leaves_nothing_on_screen() {
         // line printed earlier (the prompt before this one).
         assert!(!screen.contains('\x1b'), "an escape sequence: {screen:?}");
         assert!(run.terminal_restored, "the terminal echoes again");
+        assert!(run.paste_mode_restored, "bracketed paste is off again");
+    }
+}
+
+/// passlane#109: a paste with a line break inside it is one answer. A
+/// terminal in bracketed-paste mode — which the prompt asks for — marks
+/// where the paste begins and ends, and a line break between the marks
+/// is where the text was wrapped, not Enter. Here a response copied as
+/// two lines is pasted that way: it verifies whole, and nothing of it is
+/// left over for whatever reads the terminal next.
+#[cfg(unix)]
+#[test]
+fn a_response_pasted_as_two_lines_is_read_whole() {
+    for line_break in ["\n", "\r", "\r\n"] {
+        let scratch = Scratch::new();
+        let rid = scratch.emit_request("GitHub", "password");
+        let blob = scratch.page_response(&rid, Decision::Allow);
+        let (first, second) = blob.split_at(blob.len() / 2);
+        let paste = format!("\x1b[200~{first}{line_break}{second}\x1b[201~");
+
+        let run = scratch.run_in_pty(&["approve"], 80, "input is not shown", &paste);
+        let screen = &run.screen;
+        assert!(run.success, "{screen}");
+        // The line break is not part of the answer.
+        let received = format!("Received {} characters.", blob.len());
+        assert!(screen.contains(&received), "{screen}");
+        assert!(screen.contains("Approved"), "{screen}");
+        for start in (0..blob.len() - 12).step_by(7) {
+            assert!(
+                !screen.contains(&blob[start..start + 12]),
+                "a fragment of the paste is on screen: {screen}"
+            );
+        }
+        assert!(!screen.contains('\x1b'), "an escape sequence: {screen:?}");
+        assert!(run.terminal_restored, "the terminal echoes again");
+        assert!(run.paste_mode_restored, "bracketed paste is off again");
     }
 }
 
@@ -523,11 +589,42 @@ fn an_empty_line_at_the_approve_prompt_cancels() {
     assert!(run.screen.contains("cancelled"), "{}", run.screen);
     assert!(!run.screen.contains("Received"), "{}", run.screen);
     assert!(run.terminal_restored);
+    assert!(run.paste_mode_restored);
     // The request is still there to be answered.
     let pending = scratch.run(&["approvals", "pending"]);
     let out = String::from_utf8_lossy(&pending.stdout);
     assert!(out.contains(&rid[..8]), "{out}");
     assert!(!out.contains("granted"), "{out}");
+}
+
+/// A paste cut by Ctrl+C leaves nothing behind: the rest of it — secret
+/// material — is not on screen, and not waiting on the terminal for the
+/// shell to read and echo once the command has ended.
+#[cfg(unix)]
+#[test]
+fn a_paste_cancelled_midway_leaves_no_suffix_for_the_next_reader() {
+    let scratch = Scratch::new();
+    let rid = scratch.emit_request("GitHub", "password");
+    let suffix = "SUFFIX-OF-THE-PASTE";
+    for paste in [
+        format!("start-of-the-paste\x03{suffix}"),
+        format!("\x1b[200~start-of\rthe-paste\x03{suffix}\x1b[201~"),
+    ] {
+        let run = scratch.run_in_pty(&["approve"], 80, "input is not shown", &paste);
+        assert!(!run.success, "{}", run.screen);
+        assert!(run.screen.contains("cancelled"), "{}", run.screen);
+        assert!(!run.screen.contains(suffix), "{}", run.screen);
+        assert!(
+            !run.left_unread.contains("SUFFIX"),
+            "left for the next reader: {:?}",
+            run.left_unread
+        );
+        assert!(run.terminal_restored);
+        assert!(run.paste_mode_restored);
+    }
+    // The request is still there to be answered.
+    let pending = scratch.run(&["approvals", "pending"]);
+    assert!(String::from_utf8_lossy(&pending.stdout).contains(&rid[..8]));
 }
 
 /// Without a terminal there is no prompt to paste at: the command says
