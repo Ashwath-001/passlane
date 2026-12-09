@@ -400,37 +400,96 @@ approve what is perceptibly one action, twice. The recorded decision:
 
 ## At vault setup (passlane#85)
 
-`passlane init` and `passlane vault add` offer the phone-held key as the
-**default** second factor when creating a vault — phone first, the
-hardware key as the alternative, none still available:
+`passlane init` and `passlane vault add` ask their questions in three
+sections — **Vault** (name, new or existing, location), **Protection**
+(master password, keyfile, second factor) and **Finish** (active vault,
+keychain) — in the same order for a new and an existing vault. The
+phone-held key is the **default** second factor when creating a vault —
+phone first, the hardware key as the alternative, none still available:
 
 ```
-? Protect the vault with a second factor?
-> Phone (approve on your phone)      ← the lead choice
-  Hardware key (e.g. a YubiKey)
-  No second factor
+? Second factor:
+> Phone                               ← the lead choice
+  Hardware key
+  None
 ```
 
+The new vault's file is written, opening with the master password (and
+keyfile) alone, **before** the second factor is asked about, so neither
+the phone nor a hardware key is involved until the file exists.
 Choosing the phone pairs it inline (the SPEC §5 ceremony, when no
 approver is pinned yet) and runs the enrollment ceremony — the recovery
 sheet and its scan-back, then the one approval whose answer re-keys the
-vault — **before the vault is
-registered**: the file is written password-only, the re-key rides that
+vault: the re-key rides that
 single create-key approval (this machine never sees the secret), and the
-registry entry is recorded together with the factor only once the vault
+factor is recorded in the registry only once the vault
 opens with the holder's answer. A ceremony that is refused or expires
-registers nothing; the file it had created — an empty, password-only
-vault — is left in place, never deleted (whether the path still holds
+records no factor; the vault stays the password-only vault that was
+written, and nothing is ever deleted (whether the path still holds
 that untouched creation cannot be proven race-free, and deleting
 anything but our own empty vault is the worse failure). A registry
 write that fails rolls the re-key back — the same failure semantics a
-hardware key gets at creation. The setup ends by saying what the factor
-means: every open and save of the vault asks the phone, and the
-recovery sheet is the only way in without it.
+hardware key gets.
 
-Registering an **existing** phone-protected vault (created on another
-machine) asks which second factor it requires, and `Phone-held key`
-records the factor: the pinned holder is asked for the approval the
+A chosen factor that **cannot be used** — the pairing is cancelled, no
+hardware key is connected, or the phone refuses the key creation (or
+its approval expires or is cancelled) — does not end the command: the
+reason is printed and the second-factor question is asked again, with
+every earlier answer kept. `None` is then still available for a new
+vault, and the closing summary says how to add the phone later
+(`passlane hwkey add --phone`).
+
+**The new vault is in the registry from the moment its file exists**,
+as the password-only vault it is; the factor chosen next is recorded on
+that entry. A vault file is therefore never without its registry entry,
+whatever ends the command at the second-factor step. Ctrl+C or Esc
+there ends it with `Cancelled.` and a line saying that the vault is
+already added without a second factor, how to add the phone, and that
+`passlane vault remove <name>` takes it out again (the file is never
+deleted by passlane). One case takes the entry out again: a file that
+was replaced while the key-creation approval was pending is no longer
+the vault that was added, so it is left untouched and unregistered, and
+the error says so. The same holds for a file that changed between
+its creation and the moment a factor is added: the file is recognized
+by its KDF seed, not by whether the master password opens it, and a
+file that is not the one the setup wrote is never saved over.
+A key creation that was undone after a failed registry write counts
+as such a change too: the file is password-only again, but no longer
+provably the one the setup wrote, so the error says to add it with
+`Existing`.
+
+If the command is killed in the instant between the re-key of the file
+and the registry write that records the factor — the window
+`passlane hwkey add` has too — the vault is registered without the
+factor its file now needs, and opening it fails as if the password were
+wrong. `passlane vault remove <name>` followed by
+`passlane vault add <name>` (choose `Existing`, then the factor) puts
+the registry right; nothing in the file is lost.
+
+The setup ends with a closing summary — where the vault is, what it
+opens with, whether it is the active vault and whether its master
+password is in the keychain — and, for a vault with a second factor,
+the one warning that matters:
+
+```
+Vault 'work' added.
+
+  Location       /Users/me/Dropbox/work.kdbx
+  Opens with     master password and your phone 'iPhone'
+  Active vault   no — use --vault work, or 'passlane vault use work'
+  Keychain       master password not stored — 'passlane --vault work unlock' stores it
+
+! Keep the recovery sheet offline. Without your phone it is the only way into this vault
+  ('passlane --vault work hwkey remove --secret').
+```
+
+The commands in the summary name the vault (`--vault work`) unless it
+was made the active vault, since a plain `passlane unlock` or
+`passlane hwkey remove` works on the active one.
+
+Adding an **existing** phone-protected vault (created on another
+machine) asks which second factor it opens with (`None` first there),
+and `Phone` records the factor: the pinned holder is asked for the approval the
 vault's own challenge needs, and only a vault that opens with the
 password and that approval is registered — so unlocks route through
 the approval flow instead of failing with a misleading wrong-password
@@ -439,8 +498,8 @@ vault's path — the directory resolved, the spoken file name kept — so
 equivalent spellings (`./vault.kdbx`, a symlinked directory) derive the
 same id; the same phone, a different path, is an honest refusal. With
 nothing
-pinned here, the error explains that the phone answers only the CLI it
-was paired with: register the vault on the machine where it was
+pinned here, the question is asked again after a message that explains
+that the phone answers only the CLI it was paired with: register the vault on the machine where it was
 enrolled, bring that machine's approval state over (`approval_peers.json`
 **and** `approval_identity.json` — the latter is this CLI's private
 keys, so move it securely and never over an existing identity), or
