@@ -1,7 +1,8 @@
 # Phone-first CLI flows
 
-Design for issue #111. Status: **proposal** — nothing here is implemented. The implementation
-issues in [section 11](#11-implementation-issues) are filed once the design is agreed.
+Design for issue #111. Status: **agreed** (2026-12-09) — nothing here is implemented yet. The
+open questions are answered in [Decisions](#decisions); the work is the implementation issues in
+[section 11](#11-implementation-issues).
 
 ## 1. Summary
 
@@ -1032,7 +1033,7 @@ are gone; the guidance is printed once.
 
 ## 11. Implementation issues
 
-To be filed once the design is agreed. Each is one PR; the order is the suggested order.
+Each is one PR; the order is the suggested order.
 
 1. **`ui::style` and colour switch.** The style module, inquire's render config, `NO_COLOR` /
    `TERM=dumb` / not-a-terminal for prompts, plain lines and tables. No text changes.
@@ -1085,17 +1086,24 @@ Bugs found while reading and running the code, independent of the design. One is
   summary. They were not captured: they need a physical key.
 - **Renaming commands or options** (`hwkey`, `approvals enroll`, `approvals pair`).
 
-## Open questions
+## Decisions
 
-1. `--link` and `--no-qr`, or one option such as `--approve-with phone|page`?
-2. Narrow terminal: fall back to the link automatically (proposed), or only tell the person to
-   widen the window or use `--link`?
-3. Approval-page holders: show the link without the option (proposed), or require `--link`?
-4. The grace period and the request id leave the block with no `--verbose` to bring them back
-   (proposed). Enough?
-5. The separate tip is dropped in favour of the save block's second line and the enrollment's
-   closing line (proposed). Or keep a tip after every open?
-6. "Phone-held key" stays the name of the feature (proposed, it is in the docs, tests and issue
-   titles), or becomes "phone key"?
-7. Re-asking the factor question when pairing is cancelled or no hardware key is connected is a
-   small behaviour change beyond wording. In or out?
+The questions this design left open, as Anssi answered them on 2026-12-09. Every answer is the
+proposal as written above, so no section changes.
+
+1. **Option names:** two plain options, `--link` and `--no-qr`, with `PASSLANE_APPROVAL_LINK` and
+   `PASSLANE_NO_QR`. No single `--approve-with phone|page` option.
+2. **Narrow terminal:** the CLI says in one line that the window is too narrow for the QR code and
+   prints the link, without being asked.
+3. **Approval-page holders:** a vault whose key is held by the approval page gets the link without
+   `--link`.
+4. **Grace period and request id:** both leave the approval block. No `--verbose` option brings
+   them back.
+5. **Tip:** no separate tip line after an approval. The advice is the second line of a save block
+   and part of an enrollment's closing summary.
+6. **Feature name:** "phone-held key" stays.
+7. **Re-asking the factor question** in `vault add` and `init`, when pairing is cancelled or no
+   hardware key is connected, is in.
+
+Also agreed: no new crate for styling ([section 7](#7-formatting-and-colour)), and this document
+stays in `docs/design/`.
