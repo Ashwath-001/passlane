@@ -317,6 +317,93 @@ fn touch_notice(challenge_factor: Option<&ChallengeFactor>) -> Option<&'static s
         .then_some("Touch your hardware key")
 }
 
+/// Whether a write may take the place of the file at the vault's path.
+#[derive(Clone, Copy, PartialEq)]
+enum Replace {
+    /// A save: the vault file is replaced by its next version.
+    Existing,
+    /// The first write of a new vault: nothing may be at the path.
+    Never,
+}
+
+/// The error for creating a vault where something already is. A symbolic
+/// link counts whatever it points to — the rename that puts the new file
+/// in place would replace the link itself.
+fn refuse_to_replace(path: &Path) -> Result<(), Error> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error {
+            message: format!(
+                "Cannot tell whether a file already exists at '{}' ({}), so no vault was created \
+                 there.",
+                path.display(),
+                e
+            ),
+        }),
+        Ok(_) => Err(already_exists(path)),
+    }
+}
+
+fn already_exists(path: &Path) -> Error {
+    Error {
+        message: format!(
+            "A file already exists at '{}'. Creating a vault never replaces a file: choose \
+             another location, or add the existing vault instead.",
+            path.display()
+        ),
+    }
+}
+
+/// Put the finished temporary file of a new vault at `path` without ever
+/// replacing what may have appeared there: unlike `rename`, each step here
+/// fails atomically when the name is taken.
+///
+/// A hard link gives the complete file its name in one step. Where the
+/// filesystem has no hard links, the name is claimed with `create_new`
+/// (O_EXCL) and the bytes are copied into the file that call created.
+/// The temporary file is left for the caller to remove on an error.
+fn place_without_replacing(tmp_path: &Path, path: &Path) -> Result<(), Error> {
+    match std::fs::hard_link(tmp_path, path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(already_exists(path));
+        }
+        Err(_) => copy_to_new_file(tmp_path, path)?,
+    }
+    let _ = std::fs::remove_file(tmp_path);
+    Ok(())
+}
+
+/// The fallback of [`place_without_replacing`]: create `path` exclusively
+/// and copy the temporary file into it. A copy that fails removes the file
+/// this call created — never one that was there before, since creating it
+/// would have failed.
+fn copy_to_new_file(tmp_path: &Path, path: &Path) -> Result<(), Error> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut destination = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(already_exists(path));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let copied = File::open(tmp_path)
+        .and_then(|mut source| std::io::copy(&mut source, &mut destination))
+        .and_then(|_| destination.sync_all());
+    if let Err(e) = copied {
+        drop(destination);
+        let _ = std::fs::remove_file(path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Errors a File Provider can emit while it is busy, updating or wedged.
 /// macOS: EDEADLK=11 (the "Resource deadlock avoided" seen when a synced
 /// folder's provider is unresponsive), EBUSY=16, EAGAIN=35; on Linux
@@ -429,12 +516,19 @@ impl KeepassVault {
     /// is not a 20-byte key in hex. It may open a vault, but not protect a
     /// new one. A YubiKey factor that names no key is pinned to the one
     /// connected now.
+    ///
+    /// Creating never replaces: when anything is already at `filepath` — a
+    /// file, a folder, a symbolic link — this fails and leaves it as it
+    /// was. It is checked before the key is built, and the new file is then
+    /// put in place by an operation that fails when the name is taken, so
+    /// a file that appears in between is not replaced either.
     pub fn new_with_challenge_factor(
         filepath: &str,
         password: &str,
         keyfile: Option<&str>,
         challenge_factor: Option<&ChallengeFactor>,
     ) -> Result<KeepassVault, Error> {
+        refuse_to_replace(Path::new(filepath))?;
         if let Some(factor) = challenge_factor {
             validate_for_enrollment(factor)?;
         }
@@ -458,7 +552,7 @@ impl KeepassVault {
         if let Some(notice) = touch_notice(challenge_factor.as_ref()) {
             eprintln!("{notice} to encrypt the vault...");
         }
-        vault.save_atomically(key)?;
+        vault.write_atomically(key, Replace::Never)?;
 
         Ok(vault)
     }
@@ -738,6 +832,12 @@ impl KeepassVault {
     /// a crash mid-save leaves either the old vault or the new one — never a
     /// truncated or partially written file.
     fn save_atomically(&self, key: DatabaseKey) -> Result<(), Error> {
+        self.write_atomically(key, Replace::Existing)
+    }
+
+    /// [`Self::save_atomically`] for a save, and with [`Replace::Never`]
+    /// the first write of a new vault, which must find nothing at the path.
+    fn write_atomically(&self, key: DatabaseKey, replace: Replace) -> Result<(), Error> {
         let path = Path::new(&self.filepath);
         let dir = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -756,7 +856,12 @@ impl KeepassVault {
             self.db.save(&mut tmp, key)?;
             tmp.sync_all()?;
             drop(tmp);
-            std::fs::rename(&tmp_path, path)?;
+            match replace {
+                Replace::Existing => std::fs::rename(&tmp_path, path)?,
+                // A rename would replace a file that appeared since the
+                // constructor looked; this cannot.
+                Replace::Never => place_without_replacing(&tmp_path, path)?,
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -3692,5 +3797,152 @@ mod tests {
         let n = node.borrow();
         let entry = n.downcast_ref::<Entry>().unwrap();
         assert_eq!(entry.get("Color"), None);
+    }
+
+    /// Issue #124: creating a vault where a file already is replaced it.
+    #[test]
+    fn creating_a_vault_never_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("work.kdbx");
+        let path = path.to_str().unwrap();
+
+        // Someone's vault, with an entry in it.
+        let mut existing = KeepassVault::new(path, "first-password", None, None).unwrap();
+        existing
+            .save_one_credential(Credential::new(None, "pw", "service", "user", None, None))
+            .unwrap();
+        let before = std::fs::read(path).unwrap();
+
+        let error = KeepassVault::new(path, "second-password", None, None)
+            .err()
+            .expect("creating over an existing vault must fail");
+        assert!(
+            error.message.contains("A file already exists at"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("never replaces"),
+            "{}",
+            error.message
+        );
+
+        // Byte for byte what it was, still opening with its own password,
+        // and no temporary file left beside it.
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert!(KeepassVault::open("first-password", path, None, None).is_ok());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn creating_a_vault_never_replaces_a_file_that_is_no_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.kdbx");
+        std::fs::write(&path, b"not a vault, still someone's file").unwrap();
+
+        let result =
+            KeepassVault::new_with_challenge_factor(path.to_str().unwrap(), "password", None, None);
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"not a vault, still someone's file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn creating_a_vault_never_replaces_a_symbolic_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.kdbx");
+        let link = dir.path().join("link.kdbx");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // The link points nowhere, so nothing "exists" there by following
+        // it — the link itself is what would be replaced.
+        assert!(KeepassVault::new(link.to_str().unwrap(), "password", None, None).is_err());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+    }
+
+    /// A file that appears after the constructor looked — while the key is
+    /// built — is not replaced: putting the new file in place fails.
+    #[test]
+    fn a_file_that_appears_during_creation_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.kdbx");
+        let vault = KeepassVault {
+            db: Database::new(DatabaseConfig::default()),
+            password: "password".to_string(),
+            filepath: path.to_str().unwrap().to_string(),
+            keyfile: None,
+            challenge_factor: None,
+        };
+        let key = KeepassVault::build_key("password", &None, None).unwrap();
+        std::fs::write(&path, b"arrived meanwhile").unwrap();
+
+        assert!(vault.write_atomically(key, Replace::Never).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"arrived meanwhile");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn placing_a_new_vault_file_moves_it_and_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join(".new.tmp");
+        let path = dir.path().join("new.kdbx");
+        std::fs::write(&tmp, b"the new vault").unwrap();
+
+        place_without_replacing(&tmp, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the new vault");
+        assert!(!tmp.exists());
+
+        // Taken now: a second file does not get the name.
+        std::fs::write(&tmp, b"another").unwrap();
+        let error = place_without_replacing(&tmp, &path).err().unwrap();
+        assert!(error.message.contains("A file already exists at"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"the new vault");
+    }
+
+    /// The path taken on a filesystem without hard links.
+    #[test]
+    fn copying_to_a_new_file_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join(".new.tmp");
+        let path = dir.path().join("new.kdbx");
+        std::fs::write(&tmp, b"the new vault").unwrap();
+
+        copy_to_new_file(&tmp, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the new vault");
+
+        std::fs::write(&tmp, b"another").unwrap();
+        let error = copy_to_new_file(&tmp, &path).err().unwrap();
+        assert!(error.message.contains("A file already exists at"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"the new vault");
+    }
+
+    #[test]
+    fn a_failed_copy_to_a_new_file_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.kdbx");
+        // No temporary file to copy from.
+        assert!(copy_to_new_file(&dir.path().join(".missing.tmp"), &path).is_err());
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_vault_file_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.kdbx");
+        KeepassVault::new(path.to_str().unwrap(), "password", None, None).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
