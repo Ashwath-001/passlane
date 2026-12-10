@@ -19,7 +19,8 @@ pub mod unlock;
 pub mod vault;
 
 use std::io::IsTerminal;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::keychain;
@@ -763,16 +764,25 @@ pub(crate) fn clear_clipboard_if_it_holds(expected: &str) {
     });
 }
 
+static CLIPBOARD_COPY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CLIPBOARD_COPY_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static CLIPBOARD_COPY_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
+
+// The process-wide handler cannot be unregistered, so leave Ctrl+C outside
+// the timed copy to the active command or line editor.
+fn interrupt_clipboard_copy_if_active(active: &AtomicBool, interrupted: &AtomicBool) -> bool {
+    if active.load(Ordering::SeqCst) {
+        interrupted.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
+    }
+}
+
 /// Copies `value` to the clipboard, then waits `timeout_secs` seconds (or until
 /// Ctrl+C) and clears the clipboard if its content still matches.
 /// This function **blocks** for the timeout duration.
 pub fn copy_to_clipboard_timed(value: &str, timeout_secs: u64) {
-    use std::sync::Once;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-    static HANDLER: Once = Once::new();
-
     let mut ctx = match Clipboard::new() {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -780,25 +790,31 @@ pub fn copy_to_clipboard_timed(value: &str, timeout_secs: u64) {
             return;
         }
     };
+    if let Err(error) = CLIPBOARD_COPY_HANDLER.get_or_init(|| {
+        ctrlc::set_handler(|| {
+            interrupt_clipboard_copy_if_active(
+                &CLIPBOARD_COPY_ACTIVE,
+                &CLIPBOARD_COPY_INTERRUPTED,
+            );
+        })
+        .map_err(|error| error.to_string())
+    }) {
+        eprintln!("Failed to install Ctrl+C handler: {}", error);
+        return;
+    }
+
+    CLIPBOARD_COPY_INTERRUPTED.store(false, Ordering::SeqCst);
+    CLIPBOARD_COPY_ACTIVE.store(true, Ordering::SeqCst);
     if let Err(e) = ctx.set_text(value) {
+        CLIPBOARD_COPY_ACTIVE.store(false, Ordering::SeqCst);
         eprintln!("Failed to copy to clipboard: {}", e);
         return;
     }
 
-    // Register the Ctrl+C handler once per process (ctrlc allows only one);
-    // it just flags the wait loop below to exit early.
-    HANDLER.call_once(|| {
-        ctrlc::set_handler(|| {
-            INTERRUPTED.store(true, Ordering::SeqCst);
-        })
-        .ok();
-    });
-    INTERRUPTED.store(false, Ordering::SeqCst);
-
     // Wait in 100ms increments so we notice the interrupt quickly.
     let total_ms = timeout_secs * 1000;
     let mut elapsed = 0u64;
-    while elapsed < total_ms && !INTERRUPTED.load(Ordering::SeqCst) {
+    while elapsed < total_ms && !CLIPBOARD_COPY_INTERRUPTED.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(100));
         elapsed += 100;
     }
@@ -814,6 +830,7 @@ pub fn copy_to_clipboard_timed(value: &str, timeout_secs: u64) {
     if result.is_err() {
         log::debug!("Failed to clear clipboard after timeout");
     }
+    CLIPBOARD_COPY_ACTIVE.store(false, Ordering::SeqCst);
 }
 
 pub trait UnlockingAction {
@@ -1596,5 +1613,18 @@ mod tests {
             unlock_notice(PasswordSource::SessionAgent),
             "Unlocking vault via the session agent..."
         );
+    }
+
+    #[test]
+    fn ctrl_c_only_interrupts_an_active_timed_clipboard_copy() {
+        let active = AtomicBool::new(false);
+        let interrupted = AtomicBool::new(false);
+
+        assert!(!interrupt_clipboard_copy_if_active(&active, &interrupted));
+        assert!(!interrupted.load(Ordering::SeqCst));
+
+        active.store(true, Ordering::SeqCst);
+        assert!(interrupt_clipboard_copy_if_active(&active, &interrupted));
+        assert!(interrupted.load(Ordering::SeqCst));
     }
 }
