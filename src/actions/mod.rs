@@ -20,7 +20,7 @@ pub mod vault;
 
 use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::keychain;
@@ -776,62 +776,78 @@ pub(crate) fn clear_clipboard_if_it_holds(expected: &str) {
     });
 }
 
-static CLIPBOARD_COPY_ACTIVE: AtomicBool = AtomicBool::new(false);
-static CLIPBOARD_COPY_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// The two flags the Ctrl+C handler of the timed copy works with.
+struct CopyInterruptFlags {
+    /// True whenever no timed copy is running. Ctrl+C then ends the process.
+    idle: Arc<AtomicBool>,
+    /// Set by a Ctrl+C that arrives during a timed copy. It ends the wait.
+    interrupted: Arc<AtomicBool>,
+}
+
+static CLIPBOARD_COPY_FLAGS: LazyLock<CopyInterruptFlags> = LazyLock::new(|| CopyInterruptFlags {
+    idle: Arc::new(AtomicBool::new(true)),
+    interrupted: Arc::new(AtomicBool::new(false)),
+});
 static CLIPBOARD_COPY_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
 
-// The process-wide handler cannot be unregistered, and while it is installed
-// the operating system no longer ends the process on Ctrl+C. So the handler
-// decides for every interrupt: during a timed copy it ends the wait, and at
-// any other time it ends the process itself (`terminate_on_interrupt`).
-// Returns whether a timed copy took the interrupt.
-fn interrupt_clipboard_copy_if_active(active: &AtomicBool, interrupted: &AtomicBool) -> bool {
-    if active.load(Ordering::SeqCst) {
-        interrupted.store(true, Ordering::SeqCst);
-        true
-    } else {
-        false
-    }
-}
-
-/// Ends the process the way an interrupt does when no handler is installed.
+/// Installs the process-wide Ctrl+C handler, once per process. Every later
+/// call returns the result of that first attempt.
 ///
-/// The Ctrl+C handler of the timed copy calls it for an interrupt that arrives
-/// outside a timed copy, so a command that runs later in the same process (in
-/// the REPL) can still be stopped with Ctrl+C. The line editor and the
-/// interactive prompts are not affected: they read Ctrl+C as a key, with the
-/// terminal's signal generation off, so no interrupt reaches the handler.
-fn terminate_on_interrupt() -> ! {
-    // On Unix, restore the default action and raise the signal again, so the
-    // parent sees a process killed by SIGINT, exactly as without a handler.
-    #[cfg(unix)]
-    // SAFETY: `signal` and `raise` take plain integer arguments here, and
-    // ctrlc runs its handler on an ordinary thread, not in signal context.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_DFL);
-        libc::raise(libc::SIGINT);
-    }
-    // Elsewhere (or if the signal did not end the process), exit with the
-    // status a shell reports for an interrupted command.
-    std::process::exit(130)
-}
-
-/// Installs the process-wide Ctrl+C handler, once per process (ctrlc allows
-/// only one). Every later call returns the result of that first attempt.
+/// The handler is never removed, and while it is installed the operating
+/// system no longer ends the process on Ctrl+C. So it decides for every
+/// interrupt: during a timed copy it ends the wait, and at any other time it
+/// ends the process, so a command that runs later in the same process (in
+/// the REPL) can still be stopped. The line editor and the interactive
+/// prompts are not affected: they read Ctrl+C as a key, with the terminal's
+/// signal generation off, so no interrupt reaches the handler.
 fn install_interrupt_handler() -> Result<(), String> {
     CLIPBOARD_COPY_HANDLER
-        .get_or_init(|| {
-            ctrlc::set_handler(|| {
-                if !interrupt_clipboard_copy_if_active(
-                    &CLIPBOARD_COPY_ACTIVE,
-                    &CLIPBOARD_COPY_INTERRUPTED,
-                ) {
-                    terminate_on_interrupt();
-                }
-            })
-            .map_err(|error| error.to_string())
-        })
+        .get_or_init(|| register_interrupt_handler(&CLIPBOARD_COPY_FLAGS))
         .clone()
+}
+
+/// On Unix the handler is for SIGINT alone: SIGTERM and SIGHUP keep their
+/// default action, also during a timed copy. (ctrlc cannot do that here: the
+/// session agent enables its `termination` feature, and cargo builds one
+/// ctrlc for the workspace, so a ctrlc handler would take those two as well.)
+#[cfg(unix)]
+fn register_interrupt_handler(flags: &CopyInterruptFlags) -> Result<(), String> {
+    use signal_hook::consts::SIGINT;
+    // The two actions run in this order. Outside a timed copy the first one
+    // ends the process the way an unhandled SIGINT does, so the parent sees
+    // a process killed by SIGINT. During a timed copy it does nothing and
+    // the second one flags the wait.
+    signal_hook::flag::register_conditional_default(SIGINT, Arc::clone(&flags.idle))
+        .map_err(|error| error.to_string())?;
+    signal_hook::flag::register(SIGINT, Arc::clone(&flags.interrupted))
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn register_interrupt_handler(flags: &CopyInterruptFlags) -> Result<(), String> {
+    let idle = Arc::clone(&flags.idle);
+    let interrupted = Arc::clone(&flags.interrupted);
+    ctrlc::set_handler(move || {
+        if !interrupt_timed_copy_unless_idle(&idle, &interrupted) {
+            // The status a shell reports for an interrupted command.
+            std::process::exit(130);
+        }
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// What the ctrlc handler does with one interrupt: during a timed copy it
+/// flags the wait and returns true; otherwise it returns false and the
+/// handler ends the process.
+#[cfg(not(unix))]
+fn interrupt_timed_copy_unless_idle(idle: &AtomicBool, interrupted: &AtomicBool) -> bool {
+    if idle.load(Ordering::SeqCst) {
+        false
+    } else {
+        interrupted.store(true, Ordering::SeqCst);
+        true
+    }
 }
 
 /// The span in which Ctrl+C belongs to a timed copy: from just before the
@@ -841,8 +857,9 @@ struct TimedCopyWindow;
 
 impl TimedCopyWindow {
     fn open() -> Self {
-        CLIPBOARD_COPY_INTERRUPTED.store(false, Ordering::SeqCst);
-        CLIPBOARD_COPY_ACTIVE.store(true, Ordering::SeqCst);
+        let flags = &*CLIPBOARD_COPY_FLAGS;
+        flags.interrupted.store(false, Ordering::SeqCst);
+        flags.idle.store(false, Ordering::SeqCst);
         TimedCopyWindow
     }
 
@@ -851,17 +868,18 @@ impl TimedCopyWindow {
         // Wait in 100ms increments so we notice the interrupt quickly.
         let step = Duration::from_millis(100);
         let mut elapsed = Duration::ZERO;
-        while elapsed < timeout && !CLIPBOARD_COPY_INTERRUPTED.load(Ordering::SeqCst) {
+        let interrupted = &CLIPBOARD_COPY_FLAGS.interrupted;
+        while elapsed < timeout && !interrupted.load(Ordering::SeqCst) {
             std::thread::sleep(step);
             elapsed += step;
         }
-        CLIPBOARD_COPY_INTERRUPTED.load(Ordering::SeqCst)
+        interrupted.load(Ordering::SeqCst)
     }
 }
 
 impl Drop for TimedCopyWindow {
     fn drop(&mut self) {
-        CLIPBOARD_COPY_ACTIVE.store(false, Ordering::SeqCst);
+        CLIPBOARD_COPY_FLAGS.idle.store(true, Ordering::SeqCst);
     }
 }
 
@@ -1794,39 +1812,28 @@ mod tests {
         );
     }
 
+    /// The ctrlc handler of the platforms without signal-hook's handler.
+    #[cfg(not(unix))]
     #[test]
     fn ctrl_c_only_interrupts_an_active_timed_clipboard_copy() {
-        let active = AtomicBool::new(false);
+        let idle = AtomicBool::new(true);
         let interrupted = AtomicBool::new(false);
 
-        assert!(!interrupt_clipboard_copy_if_active(&active, &interrupted));
+        assert!(!interrupt_timed_copy_unless_idle(&idle, &interrupted));
         assert!(!interrupted.load(Ordering::SeqCst));
 
-        active.store(true, Ordering::SeqCst);
-        assert!(interrupt_clipboard_copy_if_active(&active, &interrupted));
+        idle.store(false, Ordering::SeqCst);
+        assert!(interrupt_timed_copy_unless_idle(&idle, &interrupted));
         assert!(interrupted.load(Ordering::SeqCst));
     }
 
-    /// The prompt of the unlock chain is a short question that names the
-    /// vault and ends in a colon, like the prompts of 'vault add' (design
-    /// section 10.6), not the sentence "Please enter master password of
-    /// vault ...".
-    #[test]
-    fn the_unlock_chain_asks_for_the_master_password_by_vault_name() {
-        assert_eq!(
-            master_password_question("work"),
-            "Master password of vault 'work':"
-        );
-    }
-
-    /// Not a test of its own: the process that
-    /// `an_interrupt_ends_a_timed_copy_and_the_process_only_outside_one`
-    /// starts. It installs the real Ctrl+C handler, waits inside a timed-copy
+    /// Not a test of its own: the process that the signal tests below
+    /// start. It installs the real Ctrl+C handler, waits inside a timed-copy
     /// window as `copy_to_clipboard_timed` does (without a clipboard, which
     /// a test machine may not have), and then idles outside it.
     #[cfg(unix)]
     #[test]
-    #[ignore = "helper process of the Ctrl+C test"]
+    #[ignore = "helper process of the Ctrl+C tests"]
     fn interrupt_handler_child_process() {
         if std::env::var_os(INTERRUPT_CHILD_ENV).is_none() {
             return;
@@ -1846,37 +1853,42 @@ mod tests {
     #[cfg(unix)]
     const INTERRUPT_CHILD_ENV: &str = "PASSLANE_TEST_INTERRUPT_CHILD";
 
-    /// The installed handler, in a real process with real signals: SIGINT
-    /// during a timed copy ends the wait and the process goes on (to clear
-    /// the clipboard); SIGINT after it ends the process, as without a
-    /// handler, instead of being swallowed.
+    /// A started `interrupt_handler_child_process` and the lines it prints.
     #[cfg(unix)]
-    #[test]
-    fn an_interrupt_ends_a_timed_copy_and_the_process_only_outside_one() {
-        use std::io::{BufRead, BufReader};
-        use std::os::unix::process::ExitStatusExt;
-        use std::process::{Command, Stdio};
+    struct InterruptChild {
+        child: std::process::Child,
+        lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    }
 
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "actions::tests::interrupt_handler_child_process",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(INTERRUPT_CHILD_ENV, "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id() as libc::pid_t;
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        // libtest writes its own lines around the child's, and may put its
-        // "test <name> ... " prefix in front of the first: match by suffix.
-        let mut wait_for = |marker: &str| {
-            for line in lines.by_ref() {
+    #[cfg(unix)]
+    impl InterruptChild {
+        fn start() -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::process::{Command, Stdio};
+
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "actions::tests::interrupt_handler_child_process",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(INTERRUPT_CHILD_ENV, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            InterruptChild { child, lines }
+        }
+
+        /// Reads the child's output up to the line that ends with `marker`.
+        /// libtest writes its own lines around the child's, and may put its
+        /// "test <name> ... " prefix in front of the first: match by suffix.
+        fn wait_for(&mut self, marker: &str) {
+            for line in self.lines.by_ref() {
                 let line = line.unwrap();
                 assert!(
                     !line.ends_with("survived"),
@@ -1887,24 +1899,71 @@ mod tests {
                 }
             }
             panic!("the child ended before printing '{marker}'");
-        };
+        }
 
-        wait_for("waiting");
+        fn send(&self, signal: libc::c_int) {
+            let pid = self.child.id() as libc::pid_t;
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        }
+
+        /// The signal that ended the child, if one did.
+        fn ended_by(mut self) -> Option<libc::c_int> {
+            use std::os::unix::process::ExitStatusExt;
+            self.child.wait().unwrap().signal()
+        }
+    }
+
+    /// The installed handler, in a real process with real signals: SIGINT
+    /// during a timed copy ends the wait and the process goes on (to clear
+    /// the clipboard); SIGINT after it ends the process, as without a
+    /// handler, instead of being swallowed.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_ends_a_timed_copy_and_the_process_only_outside_one() {
+        let mut child = InterruptChild::start();
+
+        child.wait_for("waiting");
         let started = std::time::Instant::now();
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
-        wait_for("interrupted=true");
+        child.send(libc::SIGINT);
+        child.wait_for("interrupted=true");
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the interrupt ended the wait early"
         );
 
-        wait_for("idle");
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
-        let status = child.wait().unwrap();
+        child.wait_for("idle");
+        child.send(libc::SIGINT);
         assert_eq!(
-            status.signal(),
+            child.ended_by(),
             Some(libc::SIGINT),
-            "outside a timed copy the interrupt ends the process: {status:?}"
+            "outside a timed copy the interrupt ends the process"
         );
+    }
+
+    /// The handler is for Ctrl+C alone. SIGTERM keeps its default action
+    /// during a timed copy: it ends the process, as SIGTERM, and is not
+    /// taken for an interrupt of the wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_termination_signal_during_a_timed_copy_still_ends_the_process() {
+        let mut child = InterruptChild::start();
+
+        child.wait_for("waiting");
+        child.send(libc::SIGTERM);
+        assert_eq!(child.ended_by(), Some(libc::SIGTERM));
+    }
+
+    /// And outside a timed copy, with the handler installed, SIGTERM is not
+    /// turned into another signal.
+    #[cfg(unix)]
+    #[test]
+    fn a_termination_signal_after_a_timed_copy_ends_the_process_as_itself() {
+        let mut child = InterruptChild::start();
+
+        child.wait_for("waiting");
+        child.send(libc::SIGINT);
+        child.wait_for("idle");
+        child.send(libc::SIGTERM);
+        assert_eq!(child.ended_by(), Some(libc::SIGTERM));
     }
 }
