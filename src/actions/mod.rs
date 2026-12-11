@@ -564,12 +564,7 @@ fn with_real_sources<T>(interactive: bool, use_sources: impl FnOnce(&UnlockSourc
     let hardware_key = |hwkey: &HwKeyConfig| ChallengeFactor::yubikey(hwkey.slot, hwkey.serial);
     let phone_answer = |config: &VaultConfig| crate::session_agent::held_phone_answer(config);
     let phone_transport = |config: &VaultConfig| crate::phone_key::transport_key(config);
-    let prompt = |vault: &str| {
-        ask_master_password(Some(&format!(
-            "Please enter master password of vault '{}'",
-            vault
-        )))
-    };
+    let prompt = |vault: &str| ask_master_password(Some(&master_password_question(vault)));
     // On stderr, whatever the source: stdout carries only the command's
     // own output, so `list --json` stays parseable (issue #126).
     let announce = |source: PasswordSource| eprintln!("{}", unlock_notice(source));
@@ -584,6 +579,12 @@ fn with_real_sources<T>(interactive: bool, use_sources: impl FnOnce(&UnlockSourc
         announce: &announce,
     };
     use_sources(&sources)
+}
+
+/// The question the unlock chain asks the master password with. It names
+/// the vault, since any command can target another one with `--vault`.
+fn master_password_question(vault: &str) -> String {
+    format!("Master password of vault '{vault}':")
 }
 
 /// The progress line of an unlock attempt. It is a notice, not output:
@@ -768,8 +769,11 @@ static CLIPBOARD_COPY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_COPY_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static CLIPBOARD_COPY_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
 
-// The process-wide handler cannot be unregistered, so leave Ctrl+C outside
-// the timed copy to the active command or line editor.
+// The process-wide handler cannot be unregistered, and while it is installed
+// the operating system no longer ends the process on Ctrl+C. So the handler
+// decides for every interrupt: during a timed copy it ends the wait, and at
+// any other time it ends the process itself (`terminate_on_interrupt`).
+// Returns whether a timed copy took the interrupt.
 fn interrupt_clipboard_copy_if_active(active: &AtomicBool, interrupted: &AtomicBool) -> bool {
     if active.load(Ordering::SeqCst) {
         interrupted.store(true, Ordering::SeqCst);
@@ -777,6 +781,28 @@ fn interrupt_clipboard_copy_if_active(active: &AtomicBool, interrupted: &AtomicB
     } else {
         false
     }
+}
+
+/// Ends the process the way an interrupt does when no handler is installed.
+///
+/// The Ctrl+C handler of the timed copy calls it for an interrupt that arrives
+/// outside a timed copy, so a command that runs later in the same process (in
+/// the REPL) can still be stopped with Ctrl+C. The line editor and the
+/// interactive prompts are not affected: they read Ctrl+C as a key, with the
+/// terminal's signal generation off, so no interrupt reaches the handler.
+fn terminate_on_interrupt() -> ! {
+    // On Unix, restore the default action and raise the signal again, so the
+    // parent sees a process killed by SIGINT, exactly as without a handler.
+    #[cfg(unix)]
+    // SAFETY: `signal` and `raise` take plain integer arguments here, and
+    // ctrlc runs its handler on an ordinary thread, not in signal context.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::raise(libc::SIGINT);
+    }
+    // Elsewhere (or if the signal did not end the process), exit with the
+    // status a shell reports for an interrupted command.
+    std::process::exit(130)
 }
 
 /// Copies `value` to the clipboard, then waits `timeout_secs` seconds (or until
@@ -792,10 +818,12 @@ pub fn copy_to_clipboard_timed(value: &str, timeout_secs: u64) {
     };
     if let Err(error) = CLIPBOARD_COPY_HANDLER.get_or_init(|| {
         ctrlc::set_handler(|| {
-            interrupt_clipboard_copy_if_active(
+            if !interrupt_clipboard_copy_if_active(
                 &CLIPBOARD_COPY_ACTIVE,
                 &CLIPBOARD_COPY_INTERRUPTED,
-            );
+            ) {
+                terminate_on_interrupt();
+            }
         })
         .map_err(|error| error.to_string())
     }) {
@@ -1626,5 +1654,17 @@ mod tests {
         active.store(true, Ordering::SeqCst);
         assert!(interrupt_clipboard_copy_if_active(&active, &interrupted));
         assert!(interrupted.load(Ordering::SeqCst));
+    }
+
+    /// The prompt of the unlock chain is a short question that names the
+    /// vault and ends in a colon, like the prompts of 'vault add' (design
+    /// section 10.6), not the sentence "Please enter master password of
+    /// vault ...".
+    #[test]
+    fn the_unlock_chain_asks_for_the_master_password_by_vault_name() {
+        assert_eq!(
+            master_password_question("work"),
+            "Master password of vault 'work':"
+        );
     }
 }
