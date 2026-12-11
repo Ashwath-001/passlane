@@ -805,10 +805,65 @@ fn terminate_on_interrupt() -> ! {
     std::process::exit(130)
 }
 
-/// Copies `value` to the clipboard, then waits `timeout_secs` seconds (or until
-/// Ctrl+C) and clears the clipboard if its content still matches.
+/// Installs the process-wide Ctrl+C handler, once per process (ctrlc allows
+/// only one). Every later call returns the result of that first attempt.
+fn install_interrupt_handler() -> Result<(), String> {
+    CLIPBOARD_COPY_HANDLER
+        .get_or_init(|| {
+            ctrlc::set_handler(|| {
+                if !interrupt_clipboard_copy_if_active(
+                    &CLIPBOARD_COPY_ACTIVE,
+                    &CLIPBOARD_COPY_INTERRUPTED,
+                ) {
+                    terminate_on_interrupt();
+                }
+            })
+            .map_err(|error| error.to_string())
+        })
+        .clone()
+}
+
+/// The span in which Ctrl+C belongs to a timed copy: from just before the
+/// value is put on the clipboard until it has been cleared again. Dropping
+/// the window hands Ctrl+C back, so every way out of the copy closes it.
+struct TimedCopyWindow;
+
+impl TimedCopyWindow {
+    fn open() -> Self {
+        CLIPBOARD_COPY_INTERRUPTED.store(false, Ordering::SeqCst);
+        CLIPBOARD_COPY_ACTIVE.store(true, Ordering::SeqCst);
+        TimedCopyWindow
+    }
+
+    /// Waits for `timeout`, or until Ctrl+C. Returns whether it was Ctrl+C.
+    fn wait(&self, timeout: Duration) -> bool {
+        // Wait in 100ms increments so we notice the interrupt quickly.
+        let step = Duration::from_millis(100);
+        let mut elapsed = Duration::ZERO;
+        while elapsed < timeout && !CLIPBOARD_COPY_INTERRUPTED.load(Ordering::SeqCst) {
+            std::thread::sleep(step);
+            elapsed += step;
+        }
+        CLIPBOARD_COPY_INTERRUPTED.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TimedCopyWindow {
+    fn drop(&mut self) {
+        CLIPBOARD_COPY_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Copies `value` to the clipboard, says so (`"<what> copied to clipboard!
+/// Clipboard will be cleared in <timeout_secs> seconds."`), then waits
+/// `timeout_secs` seconds (or until Ctrl+C) and clears the clipboard if its
+/// content still matches. `what` names the value, for example `"Password"`.
+///
+/// The line is printed only once the value is on the clipboard: when the
+/// clipboard or the Ctrl+C handler cannot be set up, the reason goes to
+/// stderr and nothing claims a copy.
 /// This function **blocks** for the timeout duration.
-pub fn copy_to_clipboard_timed(value: &str, timeout_secs: u64) {
+pub fn copy_to_clipboard_timed(what: &str, value: &str, timeout_secs: u64) {
     let mut ctx = match Clipboard::new() {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -816,36 +871,25 @@ pub fn copy_to_clipboard_timed(value: &str, timeout_secs: u64) {
             return;
         }
     };
-    if let Err(error) = CLIPBOARD_COPY_HANDLER.get_or_init(|| {
-        ctrlc::set_handler(|| {
-            if !interrupt_clipboard_copy_if_active(
-                &CLIPBOARD_COPY_ACTIVE,
-                &CLIPBOARD_COPY_INTERRUPTED,
-            ) {
-                terminate_on_interrupt();
-            }
-        })
-        .map_err(|error| error.to_string())
-    }) {
-        eprintln!("Failed to install Ctrl+C handler: {}", error);
+    if let Err(error) = install_interrupt_handler() {
+        eprintln!(
+            "Failed to install Ctrl+C handler: {}. Nothing was copied to the clipboard.",
+            error
+        );
         return;
     }
 
-    CLIPBOARD_COPY_INTERRUPTED.store(false, Ordering::SeqCst);
-    CLIPBOARD_COPY_ACTIVE.store(true, Ordering::SeqCst);
+    let window = TimedCopyWindow::open();
     if let Err(e) = ctx.set_text(value) {
-        CLIPBOARD_COPY_ACTIVE.store(false, Ordering::SeqCst);
         eprintln!("Failed to copy to clipboard: {}", e);
         return;
     }
+    println!(
+        "{} copied to clipboard! Clipboard will be cleared in {} seconds.",
+        what, timeout_secs
+    );
 
-    // Wait in 100ms increments so we notice the interrupt quickly.
-    let total_ms = timeout_secs * 1000;
-    let mut elapsed = 0u64;
-    while elapsed < total_ms && !CLIPBOARD_COPY_INTERRUPTED.load(Ordering::SeqCst) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        elapsed += 100;
-    }
+    window.wait(Duration::from_secs(timeout_secs));
 
     // Clear clipboard if it still holds the password we put there.
     let result: Result<(), ()> = (|| {
@@ -858,7 +902,7 @@ pub fn copy_to_clipboard_timed(value: &str, timeout_secs: u64) {
     if result.is_err() {
         log::debug!("Failed to clear clipboard after timeout");
     }
-    CLIPBOARD_COPY_ACTIVE.store(false, Ordering::SeqCst);
+    drop(window);
 }
 
 pub trait UnlockingAction {
@@ -1665,6 +1709,95 @@ mod tests {
         assert_eq!(
             master_password_question("work"),
             "Master password of vault 'work':"
+        );
+    }
+
+    /// Not a test of its own: the process that
+    /// `an_interrupt_ends_a_timed_copy_and_the_process_only_outside_one`
+    /// starts. It installs the real Ctrl+C handler, waits inside a timed-copy
+    /// window as `copy_to_clipboard_timed` does (without a clipboard, which
+    /// a test machine may not have), and then idles outside it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "helper process of the Ctrl+C test"]
+    fn interrupt_handler_child_process() {
+        if std::env::var_os(INTERRUPT_CHILD_ENV).is_none() {
+            return;
+        }
+        install_interrupt_handler().expect("the Ctrl+C handler installs");
+        let window = TimedCopyWindow::open();
+        println!("waiting");
+        let interrupted = window.wait(Duration::from_secs(30));
+        drop(window);
+        println!("interrupted={interrupted}");
+        println!("idle");
+        // Bounded, so a parent that never interrupts does not leave it behind.
+        std::thread::sleep(Duration::from_secs(30));
+        println!("survived");
+    }
+
+    #[cfg(unix)]
+    const INTERRUPT_CHILD_ENV: &str = "PASSLANE_TEST_INTERRUPT_CHILD";
+
+    /// The installed handler, in a real process with real signals: SIGINT
+    /// during a timed copy ends the wait and the process goes on (to clear
+    /// the clipboard); SIGINT after it ends the process, as without a
+    /// handler, instead of being swallowed.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupt_ends_a_timed_copy_and_the_process_only_outside_one() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "actions::tests::interrupt_handler_child_process",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(INTERRUPT_CHILD_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        // libtest writes its own lines around the child's, and may put its
+        // "test <name> ... " prefix in front of the first: match by suffix.
+        let mut wait_for = |marker: &str| {
+            for line in lines.by_ref() {
+                let line = line.unwrap();
+                assert!(
+                    !line.ends_with("survived"),
+                    "the child ran to its end while waiting for '{marker}'"
+                );
+                if line.ends_with(marker) {
+                    return;
+                }
+            }
+            panic!("the child ended before printing '{marker}'");
+        };
+
+        wait_for("waiting");
+        let started = std::time::Instant::now();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        wait_for("interrupted=true");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the interrupt ended the wait early"
+        );
+
+        wait_for("idle");
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGINT),
+            "outside a timed copy the interrupt ends the process: {status:?}"
         );
     }
 }
